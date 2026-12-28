@@ -510,8 +510,8 @@ export default function (self) {
 					label: 'Layout',
 					default: 'hide',
 					choices: [
-						{ id: 'hide', label: 'Full Notes (slide previews hidden)' },
-						{ id: 'default', label: 'Google Default (50/50 split)' },
+						{ id: 'hide', label: 'Full Notes (timer and previews hidden)' },
+						{ id: 'default', label: 'Notes with timer and slide previews' },
 					],
 				},
 			],

@@ -30,6 +30,8 @@ const { createPerfectCueServer } = require('./src/perfectcue-server');
 const { normalizePerfectCuePorts } = require('./src/perfectcue-port-config');
 const { armNotesAdoption } = require('./src/notes-window-adoption');
 const { createNotesLauncher, isPresentModeUrl } = require('./src/notes-launcher');
+const { applyPresenterLayout } = require('./src/presenter-view-layout');
+const { buildRenderPreviewsScript, toPreviewResponse } = require('./src/slide-previews');
 const { isSafeWindowOpenUrl, isExternalHttpUrl } = require('./src/url-safety');
 const { writeSecretFileSync, ensureSecretFileMode } = require('./src/secret-files');
 const { assessSecretStorage } = require('./src/secret-storage-health');
@@ -501,7 +503,8 @@ const KEY_FILL_SESSION_PARTITION = 'persist:keyfill';
 const GENERIC_SESSION_PARTITION = 'persist:generic';
 
 // Build BrowserWindow options for the speaker notes popup so it opens at notes-display size.
-// Google Slides presenter view uses a responsive layout: wide viewport = narrow preview column + wide notes; small viewport = 50/50. Opening at full size avoids the 50/50 split.
+// Google sizes the side panel to half of this width at open; onNotesWindowCreated then applies the
+// notesLayout preference (see src/presenter-view-layout.js).
 function getSpeakerNotesWindowOptions(notesDisplay) {
   const bounds = notesDisplay && notesDisplay.bounds ? notesDisplay.bounds : screen.getPrimaryDisplay().bounds;
   return {
@@ -728,48 +731,25 @@ function stopNotesWindowNormalizationInterval() {
   }
 }
 
-// CSS to hide the slide preview side panel in Google Slides presenter view,
-// giving full width to the speaker notes text.
-const PRESENTER_VIEW_HIDE_SIDE_PANEL_CSS = `
-  /* Hide the slide preview panel and dragger */
-  td.punch-viewer-speakernotes-side-panel {
-    display: none !important;
-  }
-  div.punch-viewer-speakernotes-dragger {
-    display: none !important;
-  }
-
-  /* Notes text takes full width */
-  div.punch-viewer-speakernotes-text-body-scrollable {
-    left: 0 !important;
-  }
-  div.punch-viewer-speakernotes-text-header-container {
-    left: 0 !important;
-  }
-  div.punch-viewer-speaker-qanda-content {
-    left: 0 !important;
-  }
-`;
-
 function onNotesWindowCreated(win) {
   startNotesWindowNormalizationInterval();
   win.once('closed', stopNotesWindowNormalizationInterval);
 
-  // Fix presenter view layout based on preference:
+  // Apply the notesLayout preference:
   // - 'hide': hide side panel entirely, notes get full width
-  // - 'default': leave Google's layout as-is (50/50)
+  // - 'default': show timer + previews at Google's minimum panel width
   win.webContents.on('did-finish-load', () => {
     if (win.isDestroyed()) return;
     const prefs = loadPreferences();
-    const mode = prefs.notesLayout || 'hide';
-
-    if (mode === 'hide') {
-      win.webContents.insertCSS(PRESENTER_VIEW_HIDE_SIDE_PANEL_CSS).then(() => {
-        logInfo('[Notes] Presenter layout: side panel hidden');
-      }).catch(() => {});
-    } else {
-      logInfo('[Notes] Presenter layout: using Google default');
-    }
+    applyPresenterLayout(win.webContents, prefs.notesLayout || 'hide').then((result) => {
+      if (result.ok) {
+        logInfo('[Notes] Presenter layout applied:', JSON.stringify(result));
+      } else {
+        logWarn('[Notes] Could not narrow the presenter side panel:', JSON.stringify(result));
+      }
+    }).catch((error) => {
+      if (!win.isDestroyed()) logWarn('[Notes] Could not apply presenter layout:', error.message);
+    });
 
     if (!win._gslideNotesZoomApplied) {
       win._gslideNotesZoomApplied = true;
@@ -839,8 +819,8 @@ function setSpeakerNotesFullscreen(window, targetDisplay) {
   if (!window || window.isDestroyed()) return;
   // Make the window invisible (but NOT hidden) to prevent seeing the resize.
   // Using setOpacity(0) instead of hide() so the window keeps its full viewport dimensions.
-  // Google Slides presenter view picks narrow-preview vs 50/50 layout based on viewport width
-  // at render time; hide() collapses the viewport to 0x0, causing the wrong layout.
+  // Google sizes the side panel from the viewport width at render time; hide() collapses the
+  // viewport to 0x0, causing the wrong layout.
   window.setOpacity(0);
 
   // Wait for page to fully load before showing
@@ -1124,224 +1104,14 @@ function openSpeakerNotesAfterLoad(win, { beforeNotes, ...notesOptions }) {
   });
 }
 
-// Capture "current slide" and "next slide" preview images from the speaker notes (Presenter View) window.
-// This avoids relying on <img src> URLs (which may be blob: and not accessible to remote devices).
-async function captureSlidePreviewsFromNotesWindow({ maxSize = 200 } = {}) {
+// Render the current and next slide previews from the presenter view's own SVG.
+// Works in every notes layout, including with the side panel hidden.
+async function captureSlidePreviewsFromNotesWindow() {
   if (!notesWindow || notesWindow.isDestroyed()) {
     return { success: false, error: 'No speaker notes window is open' };
   }
-
-  // Find rectangles of the current/next slide preview elements inside the notes window.
-  const rectInfo = await notesWindow.webContents.executeJavaScript(`
-    (function () {
-      function isVisible(el) {
-        if (!el) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-        const r = el.getBoundingClientRect();
-        if (!r || r.width < 60 || r.height < 60) return false;
-        // Must intersect viewport
-        if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) return false;
-        return true;
-      }
-
-      function rectOf(el) {
-        const r = el.getBoundingClientRect();
-        // Add a tiny padding to reduce border clipping
-        const pad = 2;
-        return {
-          x: Math.max(0, Math.floor(r.left + pad)),
-          y: Math.max(0, Math.floor(r.top + pad)),
-          width: Math.max(1, Math.floor(r.width - (pad * 2))),
-          height: Math.max(1, Math.floor(r.height - (pad * 2)))
-        };
-      }
-
-      // Try known-ish presenter-view selectors first (best effort).
-      const known = [];
-      const knownSelectors = [
-        // These may or may not exist depending on Slides updates
-        '[aria-label*="Current slide"] img',
-        '[aria-label*="Next slide"] img',
-        '[aria-label*="Next slide"] canvas',
-        '[aria-label*="Next"] img',
-        'div[class*="punch-viewer"] img',
-        'canvas',
-        'iframe',
-        'svg'
-      ];
-
-      for (const sel of knownSelectors) {
-        try {
-          document.querySelectorAll(sel).forEach(el => {
-            if (isVisible(el)) known.push(el);
-          });
-        } catch (e) {}
-      }
-
-      // Broader fallback: look for large visible elements that likely render slide previews.
-      const candidates = [];
-
-      // Visible images/canvases/iframes/svgs (Slides often uses iframes/canvas/svg)
-      document.querySelectorAll('img, canvas, iframe, svg').forEach(el => {
-        if (!isVisible(el)) return;
-        const r = el.getBoundingClientRect();
-        const ar = r.width / Math.max(1, r.height);
-        // Prefer slide-like aspect ratios (4:3 to 16:9-ish), but don't hard-reject yet
-        candidates.push({ el, area: r.width * r.height, top: r.top, left: r.left });
-      });
-
-      // Visible divs with background-image (common for thumbnails)
-      document.querySelectorAll('div[class*="punch-viewer"], div[style]').forEach(el => {
-        if (!isVisible(el)) return;
-        const style = window.getComputedStyle(el);
-        const bg = style.backgroundImage || '';
-        if (!bg || bg === 'none') return;
-        const r = el.getBoundingClientRect();
-        candidates.push({ el, area: r.width * r.height, top: r.top, left: r.left });
-      });
-
-      // Prefer left-side content (presenter preview pane is typically on the left)
-      const midX = window.innerWidth / 2;
-      const scored = candidates
-        .map(c => {
-          const r = c.el.getBoundingClientRect();
-          const centerX = r.left + r.width / 2;
-          const leftBias = centerX < midX ? 1.35 : 0.85;
-          const topBias = r.top < 80 ? 0.5 : 1.0; // avoid grabbing header UI
-          const ar = r.width / Math.max(1, r.height);
-          // Slides are commonly 4:3 (1.33) or 16:9 (1.78)
-          const arPenalty = Math.min(Math.abs(ar - 1.33), Math.abs(ar - 1.78));
-          const arBias = (ar > 1.1 && ar < 2.1) ? (1.15 - Math.min(0.6, arPenalty)) : 0.65;
-          return { ...c, score: c.area * leftBias * topBias * arBias, rect: r };
-        })
-        .sort((a, b) => b.score - a.score);
-
-      // Pick the top 2 distinct elements (by rect separation)
-      const picked = [];
-      for (const item of scored) {
-        if (picked.length >= 2) break;
-        const r = item.rect;
-        const overlapsTooMuch = picked.some(p => {
-          const pr = p.rect;
-          const overlapX = Math.max(0, Math.min(r.right, pr.right) - Math.max(r.left, pr.left));
-          const overlapY = Math.max(0, Math.min(r.bottom, pr.bottom) - Math.max(r.top, pr.top));
-          const overlapArea = overlapX * overlapY;
-          return overlapArea > (Math.min(r.width * r.height, pr.width * pr.height) * 0.5);
-        });
-        if (!overlapsTooMuch) picked.push(item);
-      }
-
-      // If we didn't find enough, try using known list
-      if (picked.length < 2 && known.length >= 2) {
-        const k = Array.from(new Set(known)).filter(isVisible).map(el => {
-          const r = el.getBoundingClientRect();
-          return { el, rect: r, score: (r.width * r.height) * 1.1 };
-        }).sort((a, b) => b.score - a.score);
-        while (picked.length < 2 && k.length) picked.push(k.shift());
-      }
-
-      // Fallback: try to anchor the "Next" thumbnail by label text, then pick a large "current" preview above it.
-      if (picked.length < 2) {
-        function findByLabelText(txt) {
-          const els = Array.from(document.querySelectorAll('*'))
-            .filter(el => {
-              if (!isVisible(el)) return false;
-              const t = (el.textContent || '').trim();
-              return t === txt;
-            });
-          // Prefer ones on the left half
-          els.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-          return els[0] || null;
-        }
-
-        const nextLabel = findByLabelText('Next');
-        if (nextLabel) {
-          let container = nextLabel;
-          for (let i = 0; i < 6 && container; i++) {
-            const hasPreview = container.querySelector && container.querySelector('img,canvas,iframe,svg,div[style]');
-            if (hasPreview) break;
-            container = container.parentElement;
-          }
-          const nextPreviewEl = container ? (container.querySelector('img,canvas,iframe,svg') || container) : null;
-          if (nextPreviewEl && isVisible(nextPreviewEl)) {
-            const nextRect = nextPreviewEl.getBoundingClientRect();
-            // Find a "current" preview above it: biggest slide-like element above nextRect.top
-            const above = scored
-              .filter(s => s.rect && (s.rect.top + s.rect.height) < (nextRect.top + 20))
-              .sort((a, b) => b.score - a.score);
-            if (above.length) {
-              picked.push(above[0]);
-              picked.push({ el: nextPreviewEl, rect: nextRect, score: nextRect.width * nextRect.height });
-            }
-          }
-        }
-      }
-
-      if (picked.length < 2) {
-        return { ok: false, error: 'Could not locate slide preview elements in presenter view' };
-      }
-
-      // Sort by vertical position: top = current, bottom = next
-      picked.sort((a, b) => a.rect.top - b.rect.top);
-
-      // Slide numbers from aria-posinset/aria-setsize when available
-      let currentSlide = null;
-      let totalSlides = null;
-      try {
-        const el = document.querySelector('[aria-posinset]');
-        if (el) {
-          const cur = parseInt(el.getAttribute('aria-posinset'), 10);
-          const tot = parseInt(el.getAttribute('aria-setsize'), 10);
-          if (!isNaN(cur)) currentSlide = cur;
-          if (!isNaN(tot)) totalSlides = tot;
-        }
-      } catch (e) {}
-
-      return {
-        ok: true,
-        current: rectOf(picked[0].el),
-        next: rectOf(picked[1].el),
-        currentSlide,
-        totalSlides
-      };
-    })()
-  `);
-
-  if (!rectInfo || !rectInfo.ok || !rectInfo.current || !rectInfo.next) {
-    return { success: false, error: rectInfo?.error || 'Failed to locate preview rectangles' };
-  }
-
-  function resizeToFit(nativeImg) {
-    const size = nativeImg.getSize();
-    const w = size.width || 1;
-    const h = size.height || 1;
-    const scale = Math.min(1, maxSize / Math.max(w, h));
-    const targetW = Math.max(1, Math.round(w * scale));
-    const targetH = Math.max(1, Math.round(h * scale));
-    return nativeImg.resize({ width: targetW, height: targetH, quality: 'good' });
-  }
-
-  const currentImg = resizeToFit(await notesWindow.webContents.capturePage(rectInfo.current));
-  const nextImg = resizeToFit(await notesWindow.webContents.capturePage(rectInfo.next));
-
-  const currentDataUrl = currentImg.toDataURL();
-  const nextDataUrl = nextImg.toDataURL();
-
-  const currentSlideNum = rectInfo.currentSlide ?? (typeof currentSlide === 'number' ? currentSlide : null);
-  const totalSlidesNum = rectInfo.totalSlides ?? null;
-  const nextSlideNum = (typeof currentSlideNum === 'number' && typeof totalSlidesNum === 'number')
-    ? (currentSlideNum < totalSlidesNum ? currentSlideNum + 1 : null)
-    : (typeof currentSlideNum === 'number' ? currentSlideNum + 1 : null);
-
-  return {
-    success: true,
-    currentSlide: currentSlideNum,
-    nextSlide: nextSlideNum,
-    totalSlides: totalSlidesNum,
-    current: { dataUrl: currentDataUrl },
-    next: { dataUrl: nextDataUrl }
-  };
+  const raw = await notesWindow.webContents.executeJavaScript(buildRenderPreviewsScript());
+  return toPreviewResponse(raw, typeof currentSlide === 'number' ? currentSlide : null);
 }
 
 function getGoogleSession() {
@@ -1410,7 +1180,7 @@ function loadPreferences() {
       }
       prefs.controllerIps = getControllerIpsFromPrefs(prefs);
       prefs.presetUrls = getPresetUrlsFromPrefs(prefs);
-      // Removed layout mode 'narrow' (broken preview scaling); treat as Google default.
+      // Removed layout mode 'narrow' (broken preview scaling); 'default' now shows the compact panel.
       if (prefs.notesLayout === 'narrow') prefs.notesLayout = 'default';
       if (prefs.presentationNativeFullscreen !== undefined && prefs.presentationNativeFullscreen !== null) {
         prefs.presentationNativeFullscreen = prefs.presentationNativeFullscreen === true;
@@ -5473,9 +5243,17 @@ function startHttpServer() {
 
       (async () => {
         try {
-          const result = await captureSlidePreviewsFromNotesWindow({ maxSize: 200 });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(result));
+          const body = JSON.stringify(await captureSlidePreviewsFromNotesWindow());
+          // Remotes poll every 2s; let them revalidate instead of re-downloading unchanged images.
+          const etag = `"${crypto.createHash('sha256').update(body).digest('base64url')}"`;
+          const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-cache', ETag: etag };
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, headers);
+            res.end();
+            return;
+          }
+          res.writeHead(200, headers);
+          res.end(body);
         } catch (error) {
           console.error('[API] Error getting slide previews:', error);
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -7733,8 +7511,7 @@ function startWebUiServer() {
       width: 18px;
       height: 18px;
     }
-        .preview-toggle-btn:disabled,
-        .preview-toggle-btn.btn-disabled {
+        .preview-toggle-btn:disabled {
           opacity: 0.45;
           cursor: not-allowed;
         }
@@ -7904,23 +7681,36 @@ function startWebUiServer() {
     .slide-previews-container.visible {
       display: block;
     }
+    /* Current slide is larger than next (1.6 : 1). The row's width is capped from a height
+       budget, so previews fill wide screens without pushing the notes off short ones. */
+    .slide-previews-container {
+      --preview-max-h: clamp(110px, 46vh, 560px);
+    }
+    /* The light theme always shows notes, whatever the toggle says. */
+    body.theme-light .slide-previews-container,
+    body.notes-visible .slide-previews-container {
+      --preview-max-h: clamp(96px, 30vh, 380px);
+    }
     .slide-previews-grid {
       background: #f8f9fa;
       border: 2px solid #e0e0e0;
       border-radius: 12px;
       padding: 14px;
-      display: flex;
-      gap: 12px;
-      flex-wrap: wrap;
-      align-items: flex-start;
-      justify-content: center;
+      display: grid;
+      grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+      box-sizing: border-box;
+      width: 100%;
+      max-width: calc(var(--preview-max-h) * 16 / 9 * 1.625 + 44px);
+      margin: 0 auto;
     }
     .slide-preview-card {
       display: flex;
       flex-direction: column;
       gap: 8px;
       align-items: center;
-      width: min(220px, 45vw);
+      min-width: 0;
     }
     .slide-preview-card.clickable {
       cursor: pointer;
@@ -7942,10 +7732,11 @@ function startWebUiServer() {
       text-align: center;
     }
     .slide-preview-img {
+      display: block;
+      box-sizing: border-box;
       width: 100%;
-      max-width: 200px;
       height: auto;
-      max-height: 200px;
+      aspect-ratio: 16 / 9;
       border-radius: 10px;
       border: 1px solid #ddd;
       background: white;
@@ -8647,40 +8438,20 @@ function startWebUiServer() {
       width: 16px;
       height: 16px;
     }
+    body.theme-light .preview-toggle-btn.active,
     body.theme-light .keyboard-toggle-btn.active {
       background: #667eea;
       color: white;
       border-color: transparent;
     }
     body.theme-light .slide-previews-grid {
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
       padding: 0 18px 12px;
       background: transparent;
       border: none;
     }
-    body.theme-light .slide-preview-card {
-      display: flex;
-      flex-direction: row;
-      gap: 8px;
-      align-items: center;
-      padding: 0;
-      background: transparent;
-      border: none;
-    }
     body.theme-light .slide-preview-img {
-      width: 96px;
-      height: 54px;
       border-radius: 2px;
       border: 1px solid var(--faire-border);
-      object-fit: cover;
-      max-width: none;
-      max-height: none;
-    }
-    body.theme-light .slide-preview-card:last-child .slide-preview-img {
-      width: 72px;
-      height: 40px;
     }
     body.theme-light .slide-preview-label {
       font-size: 10.5px;
@@ -9120,7 +8891,7 @@ function startWebUiServer() {
     body.theme-max #tab-remote.tab-content.active { display: flex; flex-direction: column; flex: 1; min-height: 0; }
     body.theme-max .remote-header { flex-shrink: 0; padding: 4px 0; }
     body.theme-max .remote-header h2 { font-size: 14px; }
-    body.theme-max .slide-previews-container { order: 1; flex: 1 1 auto; min-height: 0; margin-top: 4px; }
+    body.theme-max .slide-previews-container { order: 1; flex: 0 0 auto; margin-top: 4px; }
     body.theme-max .speaker-notes-container { order: 2; flex: 1 1 auto; min-height: 0; margin-top: 4px; }
     body.theme-max .speaker-notes-content-wrapper { height: 120px; min-height: 80px; }
     body.theme-max .remote-controls { order: 3; flex-shrink: 0; margin-top: 8px; }
@@ -9239,7 +9010,7 @@ function startWebUiServer() {
     body.theme-thumb .tab-btn { padding: 12px 20px; font-size: 15px; color: rgba(255,255,255,0.9); background: rgba(255,255,255,0.08); -webkit-tap-highlight-color: transparent; }
     body.theme-thumb .tab-btn.active { background: rgba(255,255,255,0.2); }
     body.theme-thumb #tab-remote.tab-content.active { display: flex; flex-direction: column; flex: 1; min-height: 0; }
-    body.theme-thumb .slide-previews-container { order: 1; flex: 1 1 auto; min-height: 0; }
+    body.theme-thumb .slide-previews-container { order: 1; flex: 0 0 auto; }
     body.theme-thumb .speaker-notes-container { order: 2; flex: 1 1 auto; min-height: 0; }
     body.theme-thumb .remote-controls { order: 3; flex-shrink: 0; margin-top: 12px; }
     body.theme-thumb .remote-btn { min-height: 72px; padding: 20px 24px; font-size: 20px; -webkit-tap-highlight-color: transparent; }
@@ -9314,6 +9085,21 @@ function startWebUiServer() {
     }
     body.theme-light .keyboard-hint-keys {
       color: rgba(0,0,0,0.3);
+    }
+    body.theme-dark .slide-preview-label,
+    body.theme-thumb .slide-preview-label {
+      color: rgba(255,255,255,0.75);
+    }
+    /* Phones in landscape: keep room for the notes. The header counter still shows the slide number. */
+    @media (max-height: 500px) {
+      body.theme-light .slide-previews-container,
+      body.notes-visible .slide-previews-container {
+        --preview-max-h: 60px;
+      }
+      .slide-preview-label,
+      body.theme-light .slide-preview-label {
+        display: none;
+      }
     }
     body.theme-original .slide-preview-card.clickable,
     body.theme-dark .slide-preview-card.clickable,
@@ -10134,8 +9920,8 @@ function startWebUiServer() {
         <div class="preset-group" style="margin-top: 10px;">
           <label for="web-notes-layout">Notes Layout</label>
           <select id="web-notes-layout" class="input-field" style="width: 100%; padding: 8px;">
-            <option value="hide">Full Notes (slide previews hidden)</option>
-            <option value="default">Google Default (50/50 split)</option>
+            <option value="hide">Full Notes (timer and previews hidden)</option>
+            <option value="default">Notes with timer and slide previews</option>
           </select>
           <small style="display: block; margin-top: 5px; color: #888; font-size: 12px;">Applies on next notes launch. Use Relaunch Notes to apply immediately.</small>
         </div>
@@ -10694,7 +10480,7 @@ function startWebUiServer() {
           const nextNum = data.nextSlide;
 
           currentLabel.textContent = (curNum ? ('Current Slide (' + curNum + ')') : 'Current Slide');
-          nextLabel.textContent = (nextNum ? ('Next Slide (' + nextNum + ')') : 'Next Slide');
+          nextLabel.textContent = !data.next ? 'End of slides' : (nextNum ? ('Next Slide (' + nextNum + ')') : 'Next Slide');
 
           updateRemoteSlideContext(data.currentSlide, data.totalSlides);
 
@@ -10705,6 +10491,9 @@ function startWebUiServer() {
           if (nextImg && data.next && typeof data.next.dataUrl === 'string' && data.next.dataUrl.startsWith('data:image/')) {
             nextImg.src = data.next.dataUrl;
             nextImg.classList.remove('empty');
+          } else if (nextImg) {
+            nextImg.src = placeholderSrc;
+            nextImg.classList.add('empty');
           }
         })
         .catch(err => {
@@ -11061,20 +10850,6 @@ function startWebUiServer() {
               nextBtnControls.innerHTML = nextIconSmall + ' Next Slide (' + data.nextSlide + ')';
             } else {
               nextBtnControls.innerHTML = nextIconSmall + ' Next Slide';
-            }
-          }
-
-          // Gate preview button on notes layout
-          const previewBtn = document.getElementById('previews-toggle-btn');
-          if (previewBtn) {
-            const previewsBlocked = (data.notesLayout || 'hide') === 'hide';
-            previewBtn.disabled = previewsBlocked;
-            if (previewsBlocked) {
-              previewBtn.title = 'Change layout to Google Default (50/50) to use previews';
-              previewBtn.classList.add('btn-disabled');
-            } else {
-              previewBtn.title = 'Toggle slide previews';
-              previewBtn.classList.remove('btn-disabled');
             }
           }
         })
@@ -12936,12 +12711,16 @@ function startWebUiServer() {
         path: req.url,
         method: req.method,
         headers: {
-          'Content-Type': req.headers['content-type'] || 'application/json'
+          'Content-Type': req.headers['content-type'] || 'application/json',
+          ...(req.headers['if-none-match'] ? { 'If-None-Match': req.headers['if-none-match'] } : {})
         }
       }, (apiRes) => {
         // Copy response headers
         res.writeHead(apiRes.statusCode, {
           'Content-Type': apiRes.headers['content-type'] || 'application/json',
+          ...(apiRes.headers.etag
+            ? { ETag: apiRes.headers.etag, 'Cache-Control': apiRes.headers['cache-control'] || 'private, no-cache' }
+            : {}),
           'Access-Control-Allow-Origin': '*',
           'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
           'Access-Control-Allow-Headers': 'Content-Type'

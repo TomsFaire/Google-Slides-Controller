@@ -4,6 +4,7 @@ All notable changes to Google Slides Opener are documented here.
 
 ## [Unreleased]
 
+### Fixed
 - **"Launch with notes" opens notes again.** Since 2.3.9 the app waited for a URL containing
   `/present/` before pressing the notes shortcut, but Google Slides uses `/present?slide=...`,
   so it never pressed. This affected the web remote, Companion and presets.
@@ -13,6 +14,23 @@ All notable changes to Google Slides Opener are documented here.
 - **Notes stay tracked after being closed and reopened**, so zoom, scroll and reload keep working.
 - **Failures are visible.** `/api/status` has a new `notesLaunch` object
   (`state`, `trigger`, `presses`, `reason`), and the log gives the same reason.
+- **Speaker notes side panel took half the screen.** With the timer and previews shown, the panel is
+  now 331px wide (Google's own minimum, about 17% of a 1920px display) instead of 50%. Google sizes the
+  panel once, to half of the window width at open, and never recalculates it on resize; the app opens
+  the notes window at full display size, so it always got half the display. The app now moves Google's
+  divider to its minimum after load, which also keeps the notes text and previews correctly scaled.
+- **Web remote previews toggle was disabled** whenever Notes Layout hid the side panel (the default).
+  Previews are now drawn from presenter view's own slide graphics instead of a screenshot, so they work
+  in both layouts.
+- **Web remote previews on the last slide** now show "End of slides" instead of failing.
+
+### Changed
+- **Larger, sharper web remote previews** in every theme, sized to the screen, with the current slide
+  bigger than the next one. `GET /api/get-slide-previews` returns JPEG (1280px current, 800px next)
+  instead of 200px PNG, returns `next: null` on the last slide, and supports `ETag` revalidation so
+  remotes do not re-download unchanged images on each poll.
+- **Notes Layout option names** in the app, web remote and Companion module. "Google default (50/50)" is
+  now "Notes with timer and slide previews". The stored values (`hide`, `default`) are unchanged.
 
 ## [2.4.0] - 2026-10-23
 

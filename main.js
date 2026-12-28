@@ -804,6 +804,10 @@ async function relaunchSpeakerNotesWindow() {
     notesWindow.close();
     notesWindow = null;
     await new Promise(resolve => setTimeout(resolve, 300));
+    // The presentation may have been closed during the wait.
+    if (!presentationWindow || presentationWindow.isDestroyed()) {
+      return { success: false, error: 'No presentation is open' };
+    }
   }
   openSpeakerNotes({ trigger: 'relaunch', force: true });
   sendToBackups('/api/relaunch-speaker-notes', {}).catch(err => {

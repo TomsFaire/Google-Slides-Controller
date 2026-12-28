@@ -119,7 +119,7 @@ function createNotesLauncher({
 
   function check(launch) {
     if (isNotesOpen()) return settle(launch, 'open');
-    if (launch.win.isDestroyed()) return settle(launch, 'failed', 'presentation-closed');
+    if (!launch.win || launch.win.isDestroyed()) return settle(launch, 'failed', 'presentation-closed');
 
     // An explicit request gets one press whatever the page looks like.
     if (launch.force && launch.presses === 0) return press(launch);

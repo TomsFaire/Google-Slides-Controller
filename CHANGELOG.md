@@ -2,6 +2,18 @@
 
 All notable changes to Google Slides Opener are documented here.
 
+## [Unreleased]
+
+- **"Launch with notes" opens notes again.** Since 2.3.9 the app waited for a URL containing
+  `/present/` before pressing the notes shortcut, but Google Slides uses `/present?slide=...`,
+  so it never pressed. This affected the web remote, Companion and presets.
+- **Reload restores notes and the right slide.** Notes come back on their own, also when you
+  reload again before the first reload has finished. Reload could also land on the wrong slide
+  in some decks (for example 7 instead of 5); it now returns to the slide you were on.
+- **Notes stay tracked after being closed and reopened**, so zoom, scroll and reload keep working.
+- **Failures are visible.** `/api/status` has a new `notesLaunch` object
+  (`state`, `trigger`, `presses`, `reason`), and the log gives the same reason.
+
 ## [2.4.0] - 2026-10-23
 
 - **DeckLink output.** Send slides and speaker notes out of a Blackmagic DeckLink / UltraStudio

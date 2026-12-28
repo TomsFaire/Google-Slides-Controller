@@ -29,6 +29,7 @@ const QRCode = require('qrcode');
 const { createPerfectCueServer } = require('./src/perfectcue-server');
 const { normalizePerfectCuePorts } = require('./src/perfectcue-port-config');
 const { armNotesAdoption } = require('./src/notes-window-adoption');
+const { createNotesLauncher, isPresentModeUrl } = require('./src/notes-launcher');
 const { applyPresenterLayout } = require('./src/presenter-view-layout');
 const { buildRenderPreviewsScript, toPreviewResponse } = require('./src/slide-previews');
 const { isSafeWindowOpenUrl, isExternalHttpUrl } = require('./src/url-safety');
@@ -317,8 +318,6 @@ process.on('unhandledRejection', (reason, promise) => {
 let mainWindow;
 let presentationWindow = null;
 let notesWindow = null;
-// shape: { token: number, win: BrowserWindow, retryTimer: ReturnType<typeof setTimeout>|null, hook: object|null }
-let currentNotesLaunch = null;
 // Armed one-shot presenter-view adoption hook (see src/notes-window-adoption.js).
 let notesAdoptionHook = null;
 let notesNormalizeIntervalId = null;
@@ -334,13 +333,6 @@ let lastKeyFillUrls = null; // { fillUrl, keyUrl, fillBgColor, keyBgColor } — 
 let lastGenericUrlBgColor = null; // stored for crash recovery reopen
 let keyFillFillWindow = null;
 let keyFillKeyWindow = null;
-
-// Speaker-notes launch reliability constants
-const NOTES_MAX_ATTEMPTS      = 15;   // ~15 s total window
-const NOTES_VERIFY_MS         = 1000; // wait after s-press before re-pressing
-const NOTES_READY_TIMEOUT_MS  = 20000;// max wait for present-mode gate
-const NOTES_FOCUS_SETTLE_MS   = 80;   // focus-settle delay before s-press
-const NOTES_PRESENT_SETTLE_MS = 250;  // post-navigate settle before first attempt
 
 // Google Slides speaker notes zoom: discrete steps from native baseline (Zoom in / Zoom out toolbar; see /api/zoom-in-notes).
 const NOTES_ZOOM_MIN_STEPS = -10;
@@ -489,17 +481,13 @@ function writeCrashReport(type, content) {
 }
 
 // Optional slideNumber: if provided and > 0, append #slide=id.pN so presentation opens on that slide
-function toPresentUrl(inputUrl, slideNumber) {
+function toPresentUrl(inputUrl) {
   try {
     const u = new URL(inputUrl);
     const m = u.pathname.match(/\/presentation\/d\/([^/]+)/);
     if (!m) return inputUrl;
     const id = m[1];
-    let base = `https://docs.google.com/presentation/d/${id}/present`;
-    if (typeof slideNumber === 'number' && slideNumber > 0) {
-      base += `#slide=id.p${slideNumber}`;
-    }
-    return base;
+    return `https://docs.google.com/presentation/d/${id}/present`;
   } catch (e) {
     return inputUrl;
   }
@@ -817,18 +805,7 @@ async function relaunchSpeakerNotesWindow() {
     notesWindow = null;
     await new Promise(resolve => setTimeout(resolve, 300));
   }
-  // Re-arm adoption before re-pressing "s": the hook disarmed itself when the
-  // previous notes window was adopted, so without this the relaunched popup is
-  // never tracked and the notes layout preference is never applied to it.
-  if (!currentNotesLaunch) {
-    currentNotesLaunch = { token: 0, win: presentationWindow, retryTimer: null, hook: null };
-  }
-  registerNotesWindowListener(getConfiguredNotesDisplay());
-  presentationWindow.focus();
-  await new Promise(resolve => setTimeout(resolve, 50));
-  presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'S' });
-  presentationWindow.webContents.sendInputEvent({ type: 'char', keyCode: 's' });
-  presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'S' });
+  openSpeakerNotes({ trigger: 'relaunch', force: true });
   sendToBackups('/api/relaunch-speaker-notes', {}).catch(err => {
     console.error('[Backup] Error broadcasting relaunch-speaker-notes:', err);
   });
@@ -991,20 +968,12 @@ function disposeNotesAdoptionHook() {
   if (!notesAdoptionHook) return;
   notesAdoptionHook.dispose();
   notesAdoptionHook = null;
-  if (currentNotesLaunch) currentNotesLaunch.hook = null;
 }
 
-/** Cancel any in-flight notes launch (timers + armed adoption hook). */
+/** Cancel any in-flight notes launch and disarm the adoption hook. */
 function cancelPendingNotesLaunch() {
-  if (!currentNotesLaunch) return;
-  console.log('[NotesLaunch] cancel: token=%d', currentNotesLaunch.token);
-  currentNotesLaunch.token = -1; // invalidate any running loop
-  if (currentNotesLaunch.retryTimer) {
-    clearTimeout(currentNotesLaunch.retryTimer);
-    currentNotesLaunch.retryTimer = null;
-  }
+  notesLauncher.cancel();
   disposeNotesAdoptionHook();
-  currentNotesLaunch = null;
 }
 
 /** Resolve the notes display from saved preferences, falling back to the first display. */
@@ -1018,12 +987,19 @@ function getConfiguredNotesDisplay() {
  * Internal: called when the notes BrowserWindow has been identified.
  * Disarms the adoption hook, wires up the window, and positions it.
  */
-function adoptNotesWindow(win, notesDisplay) {
+function adoptNotesWindow(win, notesDisplay, overrideBounds) {
   disposeNotesAdoptionHook();
   console.log('[NotesLaunch] adopt: presenter-view window captured');
   notesWindow = win;
+  notesLauncher.notifyOpened();
   onNotesWindowCreated(win);
   attachCrashHandlers(win, 'notes');
+  // The hook is one-shot. Re-arm it when notes close, so notes reopened from the
+  // keyboard are still tracked and a later reload knows to restore them.
+  win.once('closed', () => {
+    if (notesAdoptionHook || (notesWindow && !notesWindow.isDestroyed())) return;
+    if (presentationWindow && !presentationWindow.isDestroyed()) registerNotesWindowListener(notesDisplay);
+  });
   win.webContents.on('before-input-event', (event, input) => {
     if (input.key === 'Escape' && input.type === 'keyDown') {
       event.preventDefault();
@@ -1031,7 +1007,7 @@ function adoptNotesWindow(win, notesDisplay) {
       if (presentationWindow && !presentationWindow.isDestroyed()) presentationWindow.close();
     }
   });
-  applySpeakerNotesInitialGeometry(win, notesDisplay, null);
+  applySpeakerNotesInitialGeometry(win, notesDisplay, overrideBounds || null);
 }
 
 /**
@@ -1044,86 +1020,88 @@ function adoptNotesWindow(win, notesDisplay) {
  * notes-text reads. Scoping to the presentation webContents also prevents
  * grabbing unrelated app windows (key/fill outputs, overlays).
  *
- * Must be called after currentNotesLaunch is initialised, and re-called by any
- * path that re-triggers the "s" keypress — the hook disarms once it adopts.
+ * The hook disarms once it adopts. openSpeakerNotes() re-arms it before every
+ * launch, and closing the notes window re-arms it too.
  */
-function registerNotesWindowListener(notesDisplay) {
-  const token = currentNotesLaunch ? currentNotesLaunch.token : 0;
+function registerNotesWindowListener(notesDisplay, overrideBounds) {
   if (!presentationWindow || presentationWindow.isDestroyed()) {
-    console.warn('[NotesLaunch] register: token=%d skipped — no presentation window', token);
+    console.warn('[NotesLaunch] adoption not armed: no presentation window');
     return;
   }
-  disposeNotesAdoptionHook(); // never leave two hooks armed on the same launch
-  console.log('[NotesLaunch] register: token=%d', token);
+  disposeNotesAdoptionHook(); // never leave two hooks armed
   notesAdoptionHook = armNotesAdoption({
     webContents: presentationWindow.webContents,
-    onAdopt: win => adoptNotesWindow(win, notesDisplay)
+    onAdopt: win => adoptNotesWindow(win, notesDisplay, overrideBounds)
   });
-  if (!currentNotesLaunch) {
-    currentNotesLaunch = { token: 0, win: presentationWindow, retryTimer: null, hook: null };
-  }
-  currentNotesLaunch.hook = notesAdoptionHook;
+}
+
+/** Send the Slides "open speaker notes" shortcut. Only the launcher should call this. */
+function pressSpeakerNotesKey(win) {
+  win.focus();
+  win.webContents.focus();
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'S' });
+  win.webContents.sendInputEvent({ type: 'char', keyCode: 's' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'S' });
+}
+
+const notesLauncher = createNotesLauncher({
+  isNotesOpen: () => !!(notesWindow && !notesWindow.isDestroyed()),
+  pressKey: pressSpeakerNotesKey,
+  log: { info: logInfo, warn: logWarn }
+});
+
+/**
+ * Open speaker notes for the current presentation. Every path uses this: launch,
+ * preset, manual open, relaunch, reload and crash recovery. The outcome is logged
+ * and reported by /api/status as `notesLaunch`.
+ *
+ * @param {object} options
+ * @param {string} options.trigger What asked for notes; appears in logs and status.
+ * @param {boolean} [options.force] The operator asked explicitly: press at least once.
+ * @param {Electron.Display} [options.notesDisplay] Defaults to the saved notes display.
+ * @param {Electron.Rectangle} [options.overrideBounds] Position to restore.
+ */
+function openSpeakerNotes({ trigger, force = false, notesDisplay = getConfiguredNotesDisplay(), overrideBounds = null }) {
+  if (!notesWindow || notesWindow.isDestroyed()) registerNotesWindowListener(notesDisplay, overrideBounds);
+  return notesLauncher.open({ win: presentationWindow, trigger, force });
+}
+
+/** Press Ctrl+Shift+F5 to start presenting, unless the page is already in present mode. */
+async function ensurePresentMode(win) {
+  if (win.isDestroyed() || isPresentModeUrl(win.webContents.getURL())) return;
+  await new Promise(resolve => setTimeout(resolve, 200));
+  if (win.isDestroyed()) return;
+  console.log('[NotesLaunch] Not in present mode yet, triggering Ctrl+Shift+F5');
+  win.focus();
+  await new Promise(resolve => setTimeout(resolve, 80));
+  if (win.isDestroyed()) return;
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F5', modifiers: ['control', 'shift'] });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F5', modifiers: ['control', 'shift'] });
 }
 
 /**
- * Drive the "press s to open speaker notes" loop.
- * Checks readiness before each press and verifies success before re-pressing.
- * Bails immediately if the launch is superseded (token mismatch).
+ * Open notes in a presentation window that is about to load a deck.
+ * Notes count as wanted from this moment, so a reload during the load keeps them.
+ *
+ * @param {Electron.BrowserWindow} win
+ * @param {object} options openSpeakerNotes() options, plus:
+ * @param {() => Promise<void>} [options.beforeNotes] Runs after load, before the notes key.
  */
-function startNotesLaunchLoop(capturedWin, token, notesDisplay) {
-  let attempts = 0;
-  const startTime = Date.now();
-
-  function tick() {
-    // bail if superseded, window gone, or already captured
-    if (!currentNotesLaunch || token !== currentNotesLaunch.token) return;
-    if (!capturedWin || capturedWin.isDestroyed()) return;
-    if (notesWindow && !notesWindow.isDestroyed()) return; // already captured
-
-    if (Date.now() - startTime > NOTES_READY_TIMEOUT_MS) {
-      console.warn('[NotesLaunch] token=%d: timed out after %dms', token, NOTES_READY_TIMEOUT_MS);
-      return;
-    }
-
-    if (attempts >= NOTES_MAX_ATTEMPTS) {
-      console.warn('[NotesLaunch] token=%d: gave up after %d attempts', token, attempts);
-      return;
-    }
-    attempts++;
-
-    // Wait for present-mode readiness before first press
-    const url = capturedWin.webContents.getURL();
-    const ready = (url.includes('/present/') || url.includes('/localpresent')) &&
-                  !capturedWin.webContents.isLoading();
-
-    if (!ready) {
-      console.log('[NotesLaunch] token=%d attempt=%d: not ready yet, will retry', token, attempts);
-      if (!currentNotesLaunch) return;
-      currentNotesLaunch.retryTimer = setTimeout(tick, NOTES_VERIFY_MS);
-      return;
-    }
-
-    console.log('[NotesLaunch] token=%d attempt=%d: pressing s', token, attempts);
-    capturedWin.focus();
-    capturedWin.webContents.focus();
-    capturedWin.webContents.sendInputEvent({ type: 'keyDown', keyCode: 's' });
-    capturedWin.webContents.sendInputEvent({ type: 'char',    keyCode: 's' });
-    capturedWin.webContents.sendInputEvent({ type: 'keyUp',   keyCode: 's' });
-
-    // Wait NOTES_VERIFY_MS then check if notes appeared before re-pressing
-    if (!currentNotesLaunch) return;
-    currentNotesLaunch.retryTimer = setTimeout(() => {
-      if (!currentNotesLaunch || token !== currentNotesLaunch.token) return;
-      if (notesWindow && !notesWindow.isDestroyed()) {
-        console.log('[NotesLaunch] token=%d: captured on attempt %d', token, attempts);
-        return; // success
-      }
-      tick(); // re-press
-    }, NOTES_VERIFY_MS);
-  }
-
-  // Start after present-mode settle
-  setTimeout(tick, NOTES_PRESENT_SETTLE_MS);
+function openSpeakerNotesAfterLoad(win, { beforeNotes, ...notesOptions }) {
+  const launchId = notesLauncher.expect(notesOptions.trigger);
+  win.once('closed', () => notesLauncher.fail(launchId, 'presentation-closed'));
+  win.webContents.on('did-fail-load', (event, errorCode, description, url, isMainFrame) => {
+    const ERR_ABORTED = -3; // a redirect or a newer navigation, not a failure
+    if (isMainFrame && errorCode !== ERR_ABORTED) notesLauncher.fail(launchId, 'page-load-failed');
+  });
+  win.webContents.once('did-finish-load', async () => {
+    const isCurrent = () => presentationWindow === win && !win.isDestroyed();
+    if (!isCurrent()) return;
+    await ensurePresentMode(win);
+    if (beforeNotes) await beforeNotes();
+    // Not pending means notes were cancelled, or already opened by hand.
+    if (isCurrent() && notesLauncher.isPending()) openSpeakerNotes(notesOptions);
+  });
 }
 
 // Render the current and next slide previews from the presenter view's own SVG.
@@ -2159,6 +2137,8 @@ function stopBackupStatusPolling() {
   }
 }
 
+let lastReopenId = 0;
+
 async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen, savedNotesBounds, savedNotesZoomSteps) {
   notesZoomStepsFromDefault =
     typeof savedNotesZoomSteps === 'number'
@@ -2167,6 +2147,8 @@ async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen,
 
   // Cancel any in-flight notes launch before closing old windows
   cancelPendingNotesLaunch();
+  if (notesWereOpen) notesLauncher.expect('reload');
+  const reopenId = ++lastReopenId;
 
   if (notesWindow && !notesWindow.isDestroyed()) {
     notesWindow.removeAllListeners('closed');
@@ -2178,8 +2160,9 @@ async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen,
     presentationWindow.close();
     presentationWindow = null;
   }
-  currentSlide = null;
+  currentSlide = savedSlide; // a second reload during this one must restore the same slide
   await new Promise(resolve => setTimeout(resolve, 200));
+  if (reopenId !== lastReopenId) return; // a newer reload took over
 
   const prefs = loadPreferences();
   const displays = screen.getAllDisplays();
@@ -2200,14 +2183,9 @@ async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen,
     return { action: 'allow', overrideBrowserWindowOptions: windowOptions };
   });
 
-  // Initialize centralized launch state and register notes window listener
-  currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
-  registerNotesWindowListener(notesDisplay);
-
-  if (notesWereOpen) {
-    const token = currentNotesLaunch.token;
-    startNotesLaunchLoop(presentationWindow, token, notesDisplay);
-  }
+  registerNotesWindowListener(notesDisplay, savedNotesBounds);
+  const win = presentationWindow;
+  const isCurrent = () => presentationWindow === win && !win.isDestroyed();
 
   presentationWindow.on('closed', () => {
     presentationWindow = null;
@@ -2221,7 +2199,7 @@ async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen,
     }
   });
 
-  const presentUrl = toPresentUrl(urlToReload, savedSlide);
+  const presentUrl = toPresentUrl(urlToReload);
   lastPresentationUrl = urlToReload;
   lastContentKind = CONTENT_KIND_SLIDES;
   currentSlide = savedSlide;
@@ -2231,36 +2209,45 @@ async function reopenPresentationAtSlide(urlToReload, savedSlide, notesWereOpen,
   presentationWindow.once('ready-to-show', () => {
     if (presentationWindow && !presentationWindow.isDestroyed()) presentationWindow.focus();
   });
-  presentationWindow.webContents.once('did-finish-load', async () => {
-    if (!presentationWindow || presentationWindow.isDestroyed()) return;
-    presentationWindow.focus();
-    await new Promise(resolve => setTimeout(resolve, 200));
-    if (presentationWindow && !presentationWindow.isDestroyed()) {
-      presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F5', modifiers: ['control', 'shift'] });
-      presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F5', modifiers: ['control', 'shift'] });
-    }
-    // Restore slide position: URL fragment is often ignored; after presentation mode is ready, navigate from slide 1 to savedSlide
+  const restoreSlide = async () => {
+    if (!isCurrent()) return;
+    win.focus();
+    // Step from slide 1. Do not put "#slide=id.pN" in the URL as well: N there is an
+    // object id, not a slide number, so decks that honour it start on the wrong slide.
     const targetSlide = typeof savedSlide === 'number' && savedSlide > 1 ? savedSlide : 1;
     if (targetSlide > 1) {
       await new Promise(resolve => setTimeout(resolve, 1500));
-      if (presentationWindow && !presentationWindow.isDestroyed()) {
-        presentationWindow.focus();
-        await new Promise(resolve => setTimeout(resolve, 50));
-        const count = targetSlide - 1;
-        for (let i = 0; i < count; i++) {
-          presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Right' });
-          presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Right' });
-          if (i < count - 1) {
-            await new Promise(resolve => setTimeout(resolve, 100));
-          }
-        }
-        currentSlide = targetSlide;
-        console.log('[Reload] Restored slide position to', targetSlide);
+      if (!isCurrent()) return;
+      win.focus();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      for (let i = 0; i < targetSlide - 1; i++) {
+        if (!isCurrent()) return;
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Right' });
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Right' });
+        await new Promise(resolve => setTimeout(resolve, 100));
       }
+      if (!isCurrent()) return;
+      currentSlide = targetSlide;
+      console.log('[Reload] Restored slide position to', targetSlide);
     }
-  });
+  };
+  if (notesWereOpen) {
+    // Slide first, so the notes key cannot collide with the slide key presses.
+    openSpeakerNotesAfterLoad(win, {
+      trigger: 'reload',
+      notesDisplay,
+      overrideBounds: savedNotesBounds,
+      beforeNotes: restoreSlide
+    });
+  } else {
+    win.webContents.once('did-finish-load', async () => {
+      if (!isCurrent()) return;
+      await ensurePresentMode(win);
+      await restoreSlide();
+    });
+  }
   if (presentationWindow && !presentationWindow.isDestroyed()) {
-    setTimeout(() => presentationWindow.focus(), 500);
+    setTimeout(() => { if (isCurrent()) win.focus(); }, 500);
   }
 }
 
@@ -2268,6 +2255,7 @@ async function openSlidoPresentationDisplay(url) {
   if (!isAllowedSlidoUrl(url)) {
     throw new Error('Invalid Slido URL (must be https:// on *.sli.do)');
   }
+  cancelPendingNotesLaunch();
   try {
     if (notesWindow && !notesWindow.isDestroyed()) {
       notesWindow.removeAllListeners('closed');
@@ -2326,6 +2314,8 @@ async function reopenSlidoAtUrl(urlToReload) {
 async function openKeyFillDisplays(fillUrl, keyUrl, fillBgColor, keyBgColor) {
   if (!isAllowedKeyFillUrl(fillUrl)) throw new Error('Fill URL is not a valid URL');
   if (!isAllowedKeyFillUrl(keyUrl)) throw new Error('Key URL is not a valid URL');
+
+  cancelPendingNotesLaunch();
 
   const resolvedFillBg = /^#[0-9a-fA-F]{6}$/.test(fillBgColor) ? fillBgColor : '#000000';
   const resolvedKeyBg = /^#[0-9a-fA-F]{6}$/.test(keyBgColor) ? keyBgColor : '#000000';
@@ -2405,6 +2395,7 @@ async function openGenericUrlDisplay(url, bgColor) {
   if (!isAllowedGenericUrl(url)) {
     throw new Error('Invalid URL (must be http:// or https://)');
   }
+  cancelPendingNotesLaunch();
   try {
     if (notesWindow && !notesWindow.isDestroyed()) {
       notesWindow.removeAllListeners('closed');
@@ -2478,7 +2469,7 @@ function attachCrashHandlers(win, label) {
       const url = lastPresentationUrl;
       const reopenKind = lastContentKind;
       const slide = typeof currentSlide === 'number' ? currentSlide : 1;
-      let notesWereOpen = false;
+      let notesWereOpen = notesLauncher.isPending();
       let savedNotesBounds = null;
       const savedNotesZoomSteps = notesZoomStepsFromDefault;
       if (notesWindow && !notesWindow.isDestroyed()) {
@@ -2524,26 +2515,7 @@ function attachCrashHandlers(win, label) {
         cancelId: 1
       }).then(({ response }) => {
         if (response === 0 && presentationWindow && !presentationWindow.isDestroyed()) {
-          const boundsToRestore = savedNotesBounds;
-          const onceCreated = (event, newWin) => {
-            if (newWin === presentationWindow || newWin === mainWindow) return;
-            app.removeListener('browser-window-created', onceCreated);
-            notesWindow = newWin;
-            onNotesWindowCreated(newWin);
-            attachCrashHandlers(newWin, 'notes');
-            if (boundsToRestore && boundsToRestore.width > 0 && boundsToRestore.height > 0) {
-              setSpeakerNotesBoundsFromCache(newWin, boundsToRestore);
-            }
-          };
-          app.on('browser-window-created', onceCreated);
-          presentationWindow.focus();
-          setTimeout(() => {
-            if (presentationWindow && !presentationWindow.isDestroyed()) {
-              presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'S' });
-              presentationWindow.webContents.sendInputEvent({ type: 'char', keyCode: 's' });
-              presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'S' });
-            }
-          }, 100);
+          openSpeakerNotes({ trigger: 'crash-recovery', force: true, overrideBounds: savedNotesBounds });
         }
       }).catch(() => {});
     }
@@ -3410,7 +3382,6 @@ ipcMain.handle('open-test-presentation', async () => {
     });
 
     // Register centralized notes window listener (no loop — test path is plain launch)
-    currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
     registerNotesWindowListener(notesDisplay);
   }
 
@@ -3495,7 +3466,6 @@ ipcMain.handle('open-presentation', async (event, { url, presentationDisplayId, 
   });
 
   // Register centralized notes window listener (no loop — plain launch, no auto-press)
-  currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
   registerNotesWindowListener(notesDisplay);
 
   // Load presentation URL
@@ -3710,6 +3680,7 @@ function startHttpServer() {
           buildNumber: appBuildInfo.buildNumber,
           presentationOpen: !!(presentationWindow && !presentationWindow.isDestroyed()),
           notesOpen: !!(notesWindow && !notesWindow.isDestroyed()),
+          notesLaunch: notesLauncher.status(),
           currentSlide: currentSlide,
           totalSlides: null,
           presentationUrl: lastPresentationUrl || null,
@@ -4321,7 +4292,6 @@ function startHttpServer() {
           });
 
           // Register centralized notes window listener (no loop — plain launch, no auto-press)
-          currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
           registerNotesWindowListener(notesDisplay);
           
           // Listen for page load
@@ -4453,42 +4423,10 @@ function startHttpServer() {
             return { action: 'allow', overrideBrowserWindowOptions: windowOptions };
           });
 
-          // Initialize centralized launch state, register listener, and start the notes launch loop
-          currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
-          const withNotesToken = currentNotesLaunch.token;
+          // Track the notes window Slides opens; the launch itself starts once the page has loaded
           registerNotesWindowListener(notesDisplay);
 
-          // Listen for page load — start the notes loop after first load
-          // (the loop itself handles readiness gating; no need for separate did-navigate trigger)
-          presentationWindow.webContents.once('did-finish-load', async () => {
-            console.log('[API] Page finished loading');
-            if (!presentationWindow || presentationWindow.isDestroyed()) {
-              console.log('[API] Window destroyed before processing');
-              return;
-            }
-
-            // If we're NOT already in /present or /localpresent, attempt to trigger present mode.
-            // (Most of the time we load /present directly, so this will be skipped.)
-            try {
-              const loadedUrl = presentationWindow.webContents.getURL() || '';
-              const isPresentAlready = loadedUrl.includes('/present/') || loadedUrl.includes('/localpresent');
-              if (!isPresentAlready) {
-                await new Promise(resolve => setTimeout(resolve, 200));
-                if (presentationWindow && !presentationWindow.isDestroyed()) {
-                  console.log('[API] Not in present mode yet, triggering Ctrl+Shift+F5...');
-                  presentationWindow.focus();
-                  await new Promise(resolve => setTimeout(resolve, NOTES_FOCUS_SETTLE_MS));
-                  presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F5', modifiers: ['control', 'shift'] });
-                  presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F5', modifiers: ['control', 'shift'] });
-                }
-              }
-            } catch (e) {
-              // ignore
-            }
-
-            // Start the notes launch loop (token captured at launch time; loop handles readiness gating)
-            startNotesLaunchLoop(presentationWindow, withNotesToken, notesDisplay);
-          });
+          openSpeakerNotesAfterLoad(presentationWindow, { trigger: 'launch', notesDisplay });
           
           presentationWindow.on('closed', () => {
             presentationWindow = null;
@@ -4731,6 +4669,7 @@ function startHttpServer() {
       // Close windows after sending response to avoid errors
       setImmediate(() => {
         try {
+          cancelPendingNotesLaunch();
           if (notesWindow && !notesWindow.isDestroyed()) {
             notesWindow.removeAllListeners('closed');
             notesWindow.close();
@@ -4920,7 +4859,7 @@ function startHttpServer() {
       (async () => {
         try {
           const savedSlide = typeof currentSlide === 'number' ? currentSlide : 1;
-          const notesWereOpen = !!(notesWindow && !notesWindow.isDestroyed());
+          const notesWereOpen = notesLauncher.isPending() || !!(notesWindow && !notesWindow.isDestroyed());
           let savedNotesBounds = null;
           if (notesWereOpen && notesWindow && !notesWindow.isDestroyed()) {
             try {
@@ -4991,12 +4930,8 @@ function startHttpServer() {
 
       try {
         console.log('[API] Opening speaker notes');
-        presentationWindow.focus();
-        await new Promise(resolve => setTimeout(resolve, 50));
-        presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'S' });
-        presentationWindow.webContents.sendInputEvent({ type: 'char', keyCode: 's' });
-        presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'S' });
-        
+        openSpeakerNotes({ trigger: 'manual', force: true });
+
         // Broadcast to backups (async, don't wait)
         sendToBackups('/api/open-speaker-notes', {}).catch(err => {
           console.error('[Backup] Error broadcasting open-speaker-notes:', err);
@@ -6020,23 +5955,10 @@ function startHttpServer() {
             return { action: 'allow', overrideBrowserWindowOptions: windowOptions };
           });
 
-          // Initialize centralized launch state, register listener, and start the notes launch loop
-          currentNotesLaunch = { token: (currentNotesLaunch?.token ?? 0) + 1, win: presentationWindow, retryTimer: null, hook: null };
-          const presetNotesToken = currentNotesLaunch.token;
+          // Track the notes window Slides opens; the launch itself starts once the page has loaded
           registerNotesWindowListener(notesDisplay);
 
-          presentationWindow.webContents.once('did-finish-load', async () => {
-            if (!presentationWindow || presentationWindow.isDestroyed()) return;
-            await new Promise(resolve => setTimeout(resolve, 200));
-            if (presentationWindow && !presentationWindow.isDestroyed()) {
-              presentationWindow.focus();
-              await new Promise(resolve => setTimeout(resolve, 50));
-              presentationWindow.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'F5', modifiers: ['control', 'shift'] });
-              presentationWindow.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'F5', modifiers: ['control', 'shift'] });
-            }
-            // Start the notes launch loop after triggering present mode
-            startNotesLaunchLoop(presentationWindow, presetNotesToken, notesDisplay);
-          });
+          openSpeakerNotesAfterLoad(presentationWindow, { trigger: 'preset', notesDisplay });
           
           presentationWindow.on('closed', () => {
             presentationWindow = null;

@@ -113,3 +113,9 @@ A focused unit test for `cancelPendingNotesLaunch()` (token increments, timer cl
 ## Status log
 - _2026-06-22_ — Plan drafted (Arch). Root cause confirmed by code reading. Phase 0 complete: branch `bugfix/speaker-notes-launch-reliability` created off `main`, doc saved here. Next: Phase 1 design lock.
 - _2026-06-22_ — Phase 1–3 complete (Arch + Bob + Arch). Six paths wired. PR open for human dual-monitor testing (Phase 4). Temp [NotesLaunch] logging intentionally present for testing; will be removed after Phase 4 pass.
+- _2026-12-28_ — **Regression found and fixed** (branch `claude/notes-auto-launch-227e62`). The readiness gate in section 3 above was wrong: it looked for `/present/`, but the live URL is `/present?slide=id.p2`, so `startNotesLaunchLoop` used all 15 attempts on "not ready" and never pressed `s`. Reproduced with the unmodified app on Electron 45.6.1 against the public test deck.
+  - **Replaced by** `src/notes-launcher.js`, one routine for launch, preset, manual open, relaunch, reload and crash recovery (`openSpeakerNotes()` in `main.js`). `currentNotesLaunch`, `startNotesLaunchLoop` and the `NOTES_*` launch constants are gone.
+  - **Decisions:** launch ids only go up, because the old token restarted at 1 after a cancel. Waiting for the page does not use up key presses. An unknown Slides URL is trusted after 5 s, but never the editor, where `s` would be typed into the deck. Reload restores the slide first and opens notes last.
+  - **Unchanged on purpose:** plain "Launch presentation" does not open notes.
+  - **Failure reasons** in the log and `/api/status` → `notesLaunch.reason`: `page-still-loading`, `sign-in-required`, `not-in-present-mode`, `no-response-to-key`, `page-load-failed`, `presentation-closed`.
+  - **Pending:** manual check on the dual-monitor rig with a signed-in account and a private deck, from the packaged app and from Companion.

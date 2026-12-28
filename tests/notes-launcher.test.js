@@ -181,6 +181,15 @@ test('reports presentation-closed when the window goes away', async () => {
   assert.deepEqual(await result, { opened: false, reason: 'presentation-closed' });
 });
 
+test('reports presentation-closed when there is no window, instead of throwing', async () => {
+  const { clock, state, launcher } = setup();
+  const result = launcher.open({ win: null, trigger: 'relaunch', force: true });
+  clock.advance(2000);
+  assert.deepEqual(await result, { opened: false, reason: 'presentation-closed' });
+  assert.equal(state.presses.length, 0);
+  assert.equal(clock.pending(), 0);
+});
+
 // ── stale launches ───────────────────────────────────────────────────────────
 
 test('a cancelled launch never presses, even before its first check', async () => {

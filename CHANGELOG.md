@@ -2,7 +2,7 @@
 
 All notable changes to Google Slides Opener are documented here.
 
-## [Unreleased]
+## [2.4.1] - 2026-12-28
 
 ### Fixed
 - **"Launch with notes" opens notes again.** Since 2.3.9 the app waited for a URL containing
@@ -31,6 +31,16 @@ All notable changes to Google Slides Opener are documented here.
   remotes do not re-download unchanged images on each poll.
 - **Notes Layout option names** in the app, web remote and Companion module. "Google default (50/50)" is
   now "Notes with timer and slide previews". The stored values (`hide`, `default`) are unchanged.
+- **Electron 45.0.0 → 45.8.2.**
+- **Companion module 1.7.3.** Stays on module API 2.1, because Companion builds limited to 2.1 hide newer
+  modules. Dependabot now ignores `@companion-module/base` 2.2 and later.
+
+### Security
+- **Secret files are owner-only.** Preferences, tunnel credentials and the web remote session key were
+  readable by other users on the computer. Existing files are fixed at first start.
+- **Warning when tokens are not protected.** Cloudflare settings say so if the OS has no usable keystore.
+- **Window hardening.** Pop-ups are limited to http(s) and `about:blank`, and links in the settings window
+  open in the browser.
 
 ## [2.4.0] - 2026-10-23
 

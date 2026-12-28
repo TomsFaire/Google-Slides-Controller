@@ -1,5 +1,13 @@
 # Companion Module Changelog
 
+## [1.7.3] - 2026-12-28
+
+### Fixed
+- Pin `@companion-module/base` to 2.1.x again. A dependency update had moved it to 2.2.x, which Companion builds limited to module API 2.1 hide. Dependabot now ignores 2.2 and later.
+
+### Changed
+- **Notes Layout option names** – "Google Default (50/50 split)" is now "Notes with timer and slide previews". Existing buttons keep working.
+
 ## [1.7.2] - 2026-10-14
 
 ### Changed

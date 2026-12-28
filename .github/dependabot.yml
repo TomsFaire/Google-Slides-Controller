@@ -30,6 +30,12 @@ updates:
     labels:
       - dependencies
       - companion-module
+    ignore:
+      # Deliberate pin: Companion 5.0.0+9577 hides modules built against module
+      # API 2.2+. Patch updates within 2.1.x are still allowed. Remove this only
+      # when every Companion we use supports a newer module API.
+      - dependency-name: "@companion-module/base"
+        versions: [">=2.2.0"]
     commit-message:
       prefix: "chore"
       include: scope

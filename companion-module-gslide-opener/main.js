@@ -478,7 +478,7 @@ export default class GoogleSlidesOpenerInstance extends InstanceBase {
 						default: 'hide',
 						choices: [
 							{ id: 'hide', label: 'Full Notes' },
-							{ id: 'default', label: 'Google Default' },
+							{ id: 'default', label: 'Notes with previews' },
 						],
 					},
 				],

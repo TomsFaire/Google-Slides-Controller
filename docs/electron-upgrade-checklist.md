@@ -26,7 +26,8 @@ preset serialisation); re-testing those by hand wastes the scarce resource.
       exercises `normalizeSpeakerNotes()` and the `onHeadersReceived` charset
       rewrite. See docs/SPEAKER-NOTES-ENCODING.md
 - [ ] Presenter view window is adopted by opener (see `src/notes-window-adoption.js`)
-- [ ] `/api/get-slide-previews` thumbnails are non-blank and correctly scaled (`capturePage()`)
+- [ ] `/api/get-slide-previews` images are non-blank and sharp in both notes layouts (rendered from presenter-view SVG, `src/slide-previews.js`)
+- [ ] Notes Layout "Notes with timer and slide previews" opens with a side panel of about 331px, not half the window (`src/presenter-view-layout.js`)
 - [ ] Notes scroll and zoom endpoints work — these `executeJavaScript` against Google's live DOM
 
 ## Gate 2 — Electron API behaviour changes
